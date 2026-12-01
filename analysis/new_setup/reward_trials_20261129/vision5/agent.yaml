@@ -1,0 +1,96 @@
+params:
+  seed: 42
+  env:
+    clip_observations: 3.0
+    clip_actions: 1.0
+  algo:
+    name: a2c_continuous
+  model:
+    name: continuous_a2c_logstd
+  network:
+    name: actor_critic
+    separate: false
+    space:
+      continuous:
+        mu_activation: None
+        sigma_activation: None
+        mu_init:
+          name: default
+        sigma_init:
+          name: const_initializer
+          val: 0
+        fixed_sigma: true
+    mlp:
+      units:
+      - 512
+      - 512
+      - 256
+      - 128
+      activation: elu
+      d2rl: false
+      initializer:
+        name: default
+      regularizer:
+        name: None
+  load_checkpoint: false
+  load_path: ''
+  config:
+    name: door_opening
+    env_name: rlgpu
+    device: cuda:0
+    device_name: cuda:0
+    multi_gpu: true
+    ppo: true
+    mixed_precision: false
+    normalize_input: true
+    normalize_value: true
+    num_actors: -1
+    reward_shaper:
+      scale_value: 0.1
+    normalize_advantage: true
+    gamma: 0.99
+    tau: 0.95
+    learning_rate: 5e-4
+    lr_schedule: adaptive
+    kl_threshold: 0.02
+    score_to_win: 50000
+    max_epochs: 30000
+    save_best_after: 50
+    save_frequency: 100
+    grad_norm: 1.0
+    entropy_coef: 0.0
+    truncate_grads: true
+    e_clip: 0.2
+    horizon_length: 48
+    minibatch_size: 16384
+    mini_epochs: 6
+    critic_coef: 4
+    clip_value: true
+    seq_length: 8
+    bounds_loss_coef: 0.0001
+    central_value_config:
+      network:
+        name: actor_critic
+        central_value: true
+        mlp:
+          units:
+          - 512
+          - 256
+          - 128
+          - 64
+          activation: elu
+          d2rl: false
+          initializer:
+            name: default
+          regularizer:
+            name: None
+      minibatch_size: 16384
+      mini_epochs: 6
+      learning_rate: 5e-4
+      lr_schedule: adaptive
+      kl_threshold: 0.02
+      clip_value: true
+      normalize_input: true
+      truncate_grads: true
+    train_dir: /home/peiqi/peiqi/DoorOpening/logs/rl_games/door_opening
+    full_experiment_name: teacher_shortsweep30_tilted_tracking_vision5_4096_rank000_local000
