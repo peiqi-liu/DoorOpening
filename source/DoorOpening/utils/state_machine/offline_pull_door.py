@@ -214,7 +214,7 @@ def _traverse_after_panel_push(
         _append_state(robot_traj, door_traj, key_indices, q_robot, q_door,
                       mark_keyframe=False)
 
-    # Turn to +25 degrees only after crossing, holding the hand at slide end.
+    # Turn to the traversal yaw, holding the hand at the end of its slide.
     crossed_palm_pose = fixed_palm_pose.clone()
     crossed_palm_pose[:, 0] -= palm_slide_distance
     for step in range(1, turn_steps + 1):
@@ -236,15 +236,25 @@ def _traverse_after_panel_push(
     _append_state(robot_traj, door_traj, key_indices, q_robot, q_door,
                   mark_keyframe=True)
 
-    # Finish crossing with the arm stowed and the +25-degree yaw maintained.
+    # Restore the initial yaw as the base moves through the final crossing.
     far_base_pos = mid_base_pos.clone()
     far_base_pos[:, 0] = torch.minimum(
         torch.full_like(mid_base_pos[:, 0], -1.0), mid_base_pos[:, 0] - 1.5
     )
     far_base_pos[:, 1] = 0.0
-    far_base_pose = _make_pose(
-        far_base_pos, get_rotation_quat(0.0, 0.0, traverse_yaw, device)
-    )
+    reset_base_pos = mid_base_pos + 0.55 * (far_base_pos - mid_base_pos)
+    initial_base_rot = get_rotation_quat(0.0, 0.0, initial_yaw, device)
+    reset_base_pose = _make_pose(reset_base_pos, initial_base_rot)
+    q_robot[:10] = solve_ik(
+        robot_urdf_path, q_robot[:10], palm_pose=None,
+        base_pose=reset_base_pose, robot_initial_pose=robot_initial_pose,
+        **ik_kwargs,
+    )[0]
+    q_robot[3:10] = franka_default_q
+    _append_state(robot_traj, door_traj, key_indices, q_robot, q_door,
+                  mark_keyframe=True)
+
+    far_base_pose = _make_pose(far_base_pos, initial_base_rot)
     q_robot[:10] = solve_ik(
         robot_urdf_path, q_robot[:10], palm_pose=None,
         base_pose=far_base_pose, robot_initial_pose=robot_initial_pose,
