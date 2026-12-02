@@ -240,7 +240,7 @@ def _traverse_after_panel_push(
     far_base_pos = mid_base_pos.clone()
     far_base_pos[:, 0] = torch.minimum(
         torch.full_like(mid_base_pos[:, 0], -1.0), mid_base_pos[:, 0] - 1.5
-    )
+    ) + 0.30
     far_base_pos[:, 1] = 0.0
     reset_base_pos = mid_base_pos + 0.55 * (far_base_pos - mid_base_pos)
     initial_base_rot = get_rotation_quat(0.0, 0.0, initial_yaw, device)
