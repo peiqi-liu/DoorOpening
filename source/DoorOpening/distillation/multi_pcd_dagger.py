@@ -4730,7 +4730,18 @@ class Dagger(ViserDebugMixin, CheckpointMixin, LoggingMixin):
                 ):
                     if self.rank == 0:
                         ckpt_path = os.path.join(self.nn_dir, f"pcd_student_{iteration}.pt")
-                        self.save(ckpt_path, iteration=iteration)
+                        if self.runtime_cfg.get("rolling_checkpoints", False):
+                            slot = (iteration // self.save_interval) % 2
+                            ckpt_path = os.path.join(self.nn_dir, f"pcd_student_slot{slot}.pt")
+                            pending = pathlib.Path(ckpt_path).with_suffix(".pending.pt")
+                            self.save(str(pending), iteration=iteration)
+                            pending_yaml = pending.with_suffix(".yaml")
+                            if pending_yaml.exists():
+                                os.replace(pending_yaml, pathlib.Path(ckpt_path).with_suffix(".yaml"))
+                            os.replace(pending, ckpt_path)
+                            print(f"[checkpoint] Iteration {iteration} saved to {ckpt_path}", flush=True)
+                        else:
+                            self.save(ckpt_path, iteration=iteration)
         finally:
             self._viser_pending_debug_frame = None
             self._close_viser_debug_tools()

@@ -884,19 +884,45 @@ def state_machine_offline_right_pull_door(
     return robot_traj, door_traj, key_idx_in_key_indices
 
 
-def _grasp_orientation_from_baseline(door_initial_pose, robot_initial_pose, sample_wxyz, device):
+def _grasp_orientation_from_baseline(door_initial_pose, robot_initial_pose, sample_wxyz, device, extra_left_tilt_deg=0.0):
     # Measured panda_hand orientation in the door frame, successful baseline env 7.
     relative = torch.tensor([sample_wxyz], dtype=door_initial_pose.dtype, device=device)
     relative = relative / torch.linalg.vector_norm(relative, dim=-1, keepdim=True)
     world = quat_mul(door_initial_pose[:, 3:].to(device), relative)
-    # Tilt the downward-pointing fingertips 10 degrees farther toward world -y (robot left).
-    world = quat_mul(get_rotation_quat(-math.radians(10.0), 0.0, 0.0, device), world)
+    # Tilt downward fingertips toward world -y (robot left); the unlatch target
+    # adds a small extra tilt that is interpolated progressively during pressing.
+    world = quat_mul(get_rotation_quat(-math.radians(7.0 + extra_left_tilt_deg), 0.0, math.radians(-10.0), device), world)
     root = robot_initial_pose[:, 3:].to(device)
     desired_base = quat_mul(quat_inv(root), world)
     # solve_ik passes its wxyz base-frame tensor directly to scipy, which reads xyzw.
     # Encode the physical target accordingly without changing other planner stages.
     encoded_base = desired_base[:, [1, 2, 3, 0]]
     return quat_mul(root, encoded_base)
+
+
+def _handle_axis_world(door_urdf_path, door_initial_pose, device):
+    # At zero panel and handle angles, transform the URDF joint axis into world.
+    from yourdfpy import URDF
+    door = URDF.load(door_urdf_path, load_meshes=False)
+    joint = door.joint_map["joint_2"]
+    link_transform = door.get_transform(joint.child)
+    axis_door = link_transform[:3, :3] @ joint.axis
+    axis_door = torch.as_tensor(axis_door, dtype=door_initial_pose.dtype, device=device).reshape(1, 3)
+    axis_world = quat_apply(door_initial_pose[:, 3:].to(device), axis_door)
+    return axis_world / torch.linalg.vector_norm(axis_world, dim=-1, keepdim=True)
+
+
+def _rotate_encoded_hand_about_world_axis(encoded_hand, robot_initial_pose, axis_world, angle):
+    # Decode the solver convention, rotate in world, then encode again.
+    root = robot_initial_pose[:, 3:].to(encoded_hand.device)
+    encoded_base = quat_mul(quat_inv(root), encoded_hand)
+    physical_base = encoded_base[:, [3, 0, 1, 2]]
+    physical_world = quat_mul(root, physical_base)
+    half = 0.5 * angle
+    axis_quat = torch.cat((torch.full_like(axis_world[:, :1], math.cos(half)), axis_world * math.sin(half)), dim=-1)
+    rotated_world = quat_mul(axis_quat, physical_world)
+    rotated_base = quat_mul(quat_inv(root), rotated_world)
+    return quat_mul(root, rotated_base[:, [1, 2, 3, 0]])
 
 
 def _grasp_slerp(a, b, fraction):
@@ -943,7 +969,6 @@ def state_machine_offline_left_pull_door(
     pull_palm_yaw = -0.8 * math.pi
     pregrasp_palm_rot = _grasp_orientation_from_baseline(door_initial_pose, robot_initial_pose, [-0.01728306, 0.58168034, 0.80792346, 0.09278449], device)
     grasp_palm_rot = _grasp_orientation_from_baseline(door_initial_pose, robot_initial_pose, [0.00362654, 0.38897116, 0.91640263, 0.09431073], device)
-    unlatch_palm_rot = _grasp_orientation_from_baseline(door_initial_pose, robot_initial_pose, [-0.00255299, 0.44810732, 0.88898378, 0.09434590], device)
     default_palm_rot = pregrasp_palm_rot
 
     # Guarantee the very first keyframe starts from a fully open gripper, regardless of whatever
@@ -1055,17 +1080,20 @@ def state_machine_offline_left_pull_door(
     # -------------------------
     # Step 3: Rotate hinge (unlatch)
     # -------------------------
-    # Keep the pregrasp yaw through handle rotation. Restore neutral yaw only
-    # after the door has begun rotating in Step 4.
+    # Start returning toward the initial heading while rotating the handle.
+    # Complete half the yaw reset here and the remainder during the pull.
     base_target_pose = _make_pose(base_target_pos, pregrasp_tilt_base_rot)
     # Press this asset's own mechanical stop, not a shared angle: the unlatch threshold in sim is
     # sampled below this URDF limit by the configured stop-to-threshold gap.
     unlatch_hinge_angle = _read_handle_hard_stop_rad(door_urdf_path)
+    handle_axis_world = _handle_axis_world(door_urdf_path, door_initial_pose, device)
+    gripper_press_rotation = math.radians(20.0)
+    unlatch_palm_rot = _rotate_encoded_hand_about_world_axis(grasp_palm_rot, robot_initial_pose, handle_axis_world, gripper_press_rotation)
     # The base straightens during unlatching, which otherwise makes the solved
     # hand drift about 5 mm left. Offset the target right to hold the actual
     # lateral hand position from grasp through the handle press.
     unlatch_palm_y_delta = 0.005
-    unlatch_palm_z_delta = -0.06
+    unlatch_palm_z_delta = -0.03  # reduce downward translation while rotating the handle
 
     # Orientation shared with the pull sweep below: yaw fixed, roll held at the pull sweep's own
     # starting value (so this step ends exactly where Step 4 begins), and pitch tracks the HANDLE
@@ -1086,11 +1114,13 @@ def state_machine_offline_left_pull_door(
         frac = unlatch_step / unlatch_steps
         handle_angle = frac * unlatch_hinge_angle
         q_door = torch.tensor([0.0, handle_angle], device=device)
+        unlatch_base_yaw = _base_yaw.item() + pregrasp_base_tilt_yaw * (1.0 - 0.5 * frac)
+        base_target_pose = _make_pose(base_target_pos, get_rotation_quat(0.0, 0.0, unlatch_base_yaw, device))
 
         palm_target_pose = unlatch_base_pose.clone()
         palm_target_pose[:, 1] += frac * unlatch_palm_y_delta
         palm_target_pose[:, 2] += frac * unlatch_palm_z_delta
-        palm_target_pose[:, 3:] = _grasp_slerp(grasp_palm_rot, unlatch_palm_rot, frac)
+        palm_target_pose[:, 3:] = _rotate_encoded_hand_about_world_axis(grasp_palm_rot, robot_initial_pose, handle_axis_world, gripper_press_rotation * frac)
 
         q_robot[:10] = solve_ik(
             robot_urdf_path,
@@ -1114,7 +1144,7 @@ def state_machine_offline_left_pull_door(
     # -------------------------
     # Step 4: Pull door open
     # -------------------------
-    pull_theta_stop = 1.05
+    pull_theta_stop = 1.20
     pull_theta_step = 0.08
 
     # Handle-relative base standoff during the pull sweep; reduced by 5 cm
@@ -1177,10 +1207,9 @@ def state_machine_offline_left_pull_door(
         base_target_pos[:, 0] += pull_base_x_offset
         pull_progress = (theta.item() - pull_theta_start) / (pull_theta_stop - pull_theta_start)
         base_target_pos[:, 1] = pull_base_y_offset - pull_base_left_shift_m * pull_progress
-        # Let the door begin rotating with the pregrasp yaw still held. After
-        # the panel turns 0.30 rad, smoothly restore the base to neutral.
+        # Continue the half-completed reset smoothly as the panel opens.
         yaw_restore = max(0.0, min(1.0, (theta.item() - pull_theta_start) / 0.30))
-        pull_base_yaw = _base_yaw.item() + pregrasp_base_tilt_yaw * (1.0 - yaw_restore)
+        pull_base_yaw = _base_yaw.item() + 0.5 * pregrasp_base_tilt_yaw * (1.0 - yaw_restore)
         base_target_pose = _make_pose(
             base_target_pos,
             get_rotation_quat(0.0, 0.0, pull_base_yaw, device),
@@ -1245,19 +1274,19 @@ def state_machine_offline_left_pull_door(
 
     # Move the blocking waypoint 7 cm farther forward; IK may leave a small
     # residual difference in the achieved pose.
-    release_base_x_delta_1 = -0.42
-    release_base_y = -0.12
+    release_base_x_delta_1 = -0.471  # near the 1.20-rad panel without crossing its collision box
+    release_base_y = -0.15
     release_palm_clearance_x_offset_m = 0.12
-    release_palm_clearance_y_offset_m = 0.08
+    release_palm_clearance_y_offset_m = 0.04
     release_palm_clearance_z_m = 1.10
     release_palm_y_delta_during_turn_m = 0.05
     release_palm_x_delta_after_turn_m = 0.13
-    release_palm_y_delta_after_turn_m = 0.05
+    release_palm_y_delta_after_turn_m = 0.0
     release_base_x_delta_2 = 0.0
-    release_door_open_angle = 1.05
+    release_door_open_angle = 1.20
 
     # Once the panel is open, turn right to block it while the base advances.
-    tilt_base_yaw = -0.8
+    tilt_base_yaw = -math.radians(60.0)  # pull-door blocking yaw
     tilted_base_rot = get_rotation_quat(
         0.0,
         0.0,
@@ -1272,12 +1301,11 @@ def state_machine_offline_left_pull_door(
     release_to_clearance_y_offset_m = 0.04
     clearance_world_z_m = 1.20
     release_to_retreat_x_offset_m = 0.25
-    # Follow the tilted base's backward axis from the clearance waypoint,
-    # avoiding a robot-relative rightward drift during the retreat.
-    release_to_retreat_y_offset_m = -0.156
+    # Keep the same world lateral position as the preceding clearance waypoint.
+    release_to_retreat_y_offset_m = release_to_clearance_y_offset_m
     retreat_world_z_m = 1.20
     retreat_to_forward_left_x_offset_m = -0.05
-    retreat_to_forward_left_y_offset_m = -0.424
+    retreat_to_forward_left_y_offset_m = -0.524
     contact_virtual_door_angle = release_door_open_angle
     push_door_open_angle = 1.5
 

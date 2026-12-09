@@ -178,6 +178,7 @@ parser.add_argument(
 )
 parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
 parser.add_argument("--save-interval", type=int, default=None, help="Student checkpoint interval in iterations.")
+parser.add_argument("--rolling-checkpoints", action="store_true", help="Alternate between two student checkpoint slots.")
 parser.add_argument("--teacher", type=str, default=None, help="Teacher checkpoint to use")
 parser.add_argument("--teacher-partnetv5", "--teacher_partnetv5", dest="teacher_partnetv5", type=str, default=None, help="Teacher checkpoint for PartNetv5.")
 parser.add_argument("--teacher-partnetv6", "--teacher_partnetv6", dest="teacher_partnetv6", type=str, default=None, help="Teacher checkpoint for PartNetv6.")
@@ -533,6 +534,8 @@ def main(env_cfg, agent_cfg: dict):
         dagger_runtime_cfg.setdefault("num_iters", 100_000)
     if args_cli.save_interval is not None:
         dagger_runtime_cfg["save_interval"] = max(1, args_cli.save_interval)
+    if args_cli.rolling_checkpoints:
+        dagger_runtime_cfg["rolling_checkpoints"] = True
     if args_cli.pointcloud_source is not None:
         dagger_runtime_cfg["pointcloud_source"] = args_cli.pointcloud_source
     else:
