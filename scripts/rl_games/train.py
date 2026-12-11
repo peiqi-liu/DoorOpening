@@ -116,8 +116,9 @@ selected_door_families = _normalize_family_selection(args_cli.door_families)
 if selected_door_families is not None:
     os.environ["DOOROPENING_MULTI_DOOR_FAMILIES"] = ",".join(selected_door_families)
     print(f"[INFO] Using multi-door families: {selected_door_families}")
-# always enable cameras to record video
-if args_cli.video:
+# Only the recording worker needs an RTX renderer.
+record_video = args_cli.video and int(os.environ.get("RANK", "0")) == 0
+if record_video:
     args_cli.enable_cameras = True
 
 # clear out sys.argv for Hydra
@@ -282,6 +283,10 @@ def _install_writer_step_counter(agent):
                 pass
         return value
 
+    task_env = _resolve_isaaclab_env(agent.vec_env)
+    grouped = getattr(task_env.cfg, "eureka_pull", False)
+    pending = {}
+    pending_epoch = None
     wandb_log_queue = None
     if wandb is not None and wandb.run is not None:
         import queue
@@ -296,6 +301,9 @@ def _install_writer_step_counter(agent):
                     break
                 data, step = item
                 try:
+                    video_path = data.pop("_pull_video_path", None)
+                    if video_path is not None:
+                        data["rollout/video"] = wandb.Video(video_path, format="mp4")
                     wandb.log(data, step=step)
                 except Exception as e:
                     print(f"[WARNING] wandb.log() failed in background thread: {e}")
@@ -303,11 +311,23 @@ def _install_writer_step_counter(agent):
         threading.Thread(target=_wandb_log_worker, daemon=True, name="dooropening-wandb-log").start()
 
     def _counting_add_scalar(tag, scalar_value, global_step=None, *args, **kwargs):
+        nonlocal pending_epoch, pending
         current_wandb_step = agent.dooropening_wandb_step
         result = original_add_scalar(tag, scalar_value, global_step, *args, **kwargs)
         if wandb_log_queue is not None:
             try:
-                wandb_log_queue.put_nowait(({tag: _to_scalar(scalar_value)}, current_wandb_step))
+                if grouped:
+                    epoch = int(agent.epoch_num)
+                    if pending_epoch is not None and pending_epoch != epoch:
+                        wandb_log_queue.put_nowait((pending, pending_epoch))
+                        pending = {}
+                    pending_epoch = epoch
+                    pending[tag] = _to_scalar(scalar_value)
+                    if getattr(task_env, "_pull_video_path", None) is not None:
+                        pending["_pull_video_path"] = task_env._pull_video_path
+                        task_env._pull_video_path = None
+                else:
+                    wandb_log_queue.put_nowait(({tag: _to_scalar(scalar_value)}, current_wandb_step))
             except queue.Full:
                 print(
                     f"[WARNING] wandb log queue full; dropping scalar '{tag}' at step "
@@ -414,6 +434,50 @@ def _restore_env_curriculum_progress(agent):
         f"[INFO] Resumed curriculum progress from checkpoint: epoch={epoch_num}, frame={frame} -> "
         f"common_step_counter={int(env_steps)} (ADR increments and reset curriculum continue from here)."
     )
+
+
+class PullRecordVideo(gym.wrappers.RecordVideo):
+    def stop_recording(self):
+        path = os.path.join(self.video_folder, f"{self._video_name}.mp4")
+        super().stop_recording()
+        if os.path.isfile(path):
+            self.unwrapped._pull_video_path = path
+
+
+class PullEpisodeObserver(IsaacAlgoObserver):
+    start_names = ("normal", "pregrasp", "grasp", "unlatch", "swing", "block", "release", "enter", "traverse")
+
+    def after_init(self, algo):
+        super().after_init(algo)
+        env = _resolve_isaaclab_env(algo.vec_env)
+        self.stage_names = tuple(env.cfg.pull_stages)
+        self.totals = torch.zeros(
+            (len(self.start_names), 3 + len(self.stage_names)), dtype=torch.long, device=env.device
+        )
+        env._pull_episode_totals = self.totals
+        env._pull_episode_stage_ids = torch.arange(len(self.stage_names), device=env.device)
+
+    def after_steps(self):
+        # All ranks enter once per rollout, including ranks with zero finished episodes.
+        if self.algo.multi_gpu:
+            torch.distributed.all_reduce(self.totals)
+        if self.algo.global_rank == 0:
+            baseline = self.totals[:, :3]
+            groups = torch.cat((baseline.sum(dim=0, keepdim=True), baseline))
+            normal = self.totals[0].tolist()
+            normal_count, normal_success = normal[:2]
+            for stage_name, count in zip((*self.stage_names, "success"), (*normal[3:], normal_success)):
+                prefix = f"episode/normal_funnel/{stage_name}"
+                self.writer.add_scalar(f"{prefix}/count", count, self.algo.epoch_num)
+                if normal_count:
+                    self.writer.add_scalar(f"{prefix}/fraction", count / normal_count, self.algo.epoch_num)
+            for name, (count, successes, steps) in zip(("all", *self.start_names), groups.tolist()):
+                prefix = f"episode/{name}"
+                self.writer.add_scalar(f"{prefix}/completed", count, self.algo.epoch_num)
+                if count:
+                    self.writer.add_scalar(f"{prefix}/success_rate", successes / count, self.algo.epoch_num)
+                    self.writer.add_scalar(f"{prefix}/length_steps", steps / count, self.algo.epoch_num)
+        self.totals.zero_()
 
 
 class DoorOpeningRunner(Runner):
@@ -617,7 +681,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     _faulthandler.dump_traceback_later(_HANG_DUMP_SECONDS, repeat=True, file=sys.stderr)
 
     # create isaac environment
-    env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
+    env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if record_video else None)
 
     # Env created successfully — disarm the watchdog.
     _faulthandler.cancel_dump_traceback_later()
@@ -663,7 +727,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env = multi_agent_to_single_agent(env)
 
     # wrap for video recording
-    if args_cli.video and global_rank == 0:
+    if record_video:
         video_kwargs = {
             "video_folder": os.path.join(log_root_path, log_dir, "videos", "train"),
             "step_trigger": lambda step: step % args_cli.video_interval == 0,
@@ -672,7 +736,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         }
         print("[INFO] Recording videos during training.")
         print_dict(video_kwargs, nesting=4)
-        env = gym.wrappers.RecordVideo(env, **video_kwargs)
+        recorder = PullRecordVideo if getattr(env_cfg, "eureka_pull", False) else gym.wrappers.RecordVideo
+        env = recorder(env, **video_kwargs)
 
     # wrap around environment for rl-games
     env = RlGamesVecEnvWrapper(env, rl_device, clip_obs, clip_actions, obs_groups, concate_obs_groups)
@@ -688,16 +753,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     agent_cfg["params"]["config"]["num_actors"] = env.unwrapped.num_envs
     # create runner from rl-games
 
+    observer = PullEpisodeObserver() if getattr(env_cfg, "eureka_pull", False) else IsaacAlgoObserver()
     if "pbt" in agent_cfg and agent_cfg["pbt"]["enabled"]:
         if MultiObserver is None or PbtAlgoObserver is None:
             raise ImportError(
                 "PBT is enabled in the agent config, but this installed isaaclab_rl build does not export "
                 "MultiObserver/PbtAlgoObserver. Disable PBT or install a compatible Isaac Lab version."
             )
-        observers = MultiObserver([IsaacAlgoObserver(), PbtAlgoObserver(agent_cfg, args_cli)])
+        observers = MultiObserver([observer, PbtAlgoObserver(agent_cfg, args_cli)])
         runner = DoorOpeningRunner(observers)
     else:
-        runner = DoorOpeningRunner(IsaacAlgoObserver())
+        runner = DoorOpeningRunner(observer)
 
     runner.load(agent_cfg)
 

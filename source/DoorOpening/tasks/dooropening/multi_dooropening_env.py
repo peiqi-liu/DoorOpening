@@ -1,4 +1,5 @@
 import inspect
+import json
 import math
 import os
 import torch
@@ -16,6 +17,7 @@ from DoorOpening.assets.door.multi_door_cfg import (
     asset_paths as door_asset_paths,
     asset_family_ids,
     board_offsets,
+    board_bboxes,
     closed_handle_offsets_base,
     configure_multi_door_assets_for_rank,
     set_door_latch_state,
@@ -38,7 +40,7 @@ from DoorOpening.tasks.dooropening.contact_force_utils import (
     get_self_contact_body_force_norm,
 )
 from DoorOpening.utils.pose_utils import world_to_local
-from isaaclab.utils.math import quat_conjugate, quat_apply, quat_mul
+from isaaclab.utils.math import quat_conjugate, quat_apply, quat_mul, quat_from_euler_xyz
 from DoorOpening.utils.quat_utils import quat_to_6d
 from typing import Tuple
 
@@ -370,13 +372,91 @@ class DooropeningEnv(DirectRLEnv):
             )
         self.handle_offsets = handle_offsets.to(self.device)[self.env_asset_indices]
         self.board_offsets = board_offsets.to(self.device)[self.env_asset_indices]
+        if self.cfg.eureka_pull:
+            self._task_door_bbox = board_bboxes.to(self.device)[self.env_asset_indices]
+            self._task_stage = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+            self._task_gate_steps = torch.zeros_like(self._task_stage)
+            self._pull_press_peak = torch.zeros(self.num_envs, device=self.device)
+            self._pull_hold_peak = torch.zeros_like(self._task_stage)
+            self._task_stage_steps = torch.zeros_like(self._task_stage)
+            self._task_stage_limits = torch.tensor(
+                self.cfg.pull_stage_limits, device=self.device
+            )
+            self._task_potential = torch.full((self.num_envs,), float("nan"), device=self.device)
+            self._task_reward = torch.zeros_like(self._task_potential)
+            self._task_success = torch.zeros_like(self._task_stage, dtype=torch.bool)
+            self._task_handle_idx = self._door_body_idx[self.door_body_names.index("link_2")]
+            self._pull_wrist_idx = self.robot.find_bodies("panda_hand")[0][0]
+            self._task_palm_idx = self._robot_key_body_idx[self._robot_palm_id_in_key_body_idx]
+            # The moving link includes the stem and sometimes a return hook. Target the
+            # physical bar between them using the same local geometry as its collider.
+            centers, axes, press_points, patch_centers, patch_sizes = [], [], [], [], []
+            for asset_path in door_asset_paths:
+                with Path(asset_path).with_name("variant_meta.json").open() as stream:
+                    handle = json.load(stream)["handle"]
+                lever = next(p for p in handle["collision_primitives"] if p["name"] == "handle_main_lever")
+                centers.append(lever["origin_xyz"])
+                axis = handle["lever_direction_link2"]
+                axes.append(axis)
+                length = sum(abs(component) * size for component, size in zip(axis, lever["size"]))
+                press_points.append([center + 0.25 * length * component
+                                     for center, component in zip(lever["origin_xyz"], axis)])
+                # Use the inner 20–90% of the collidable bar to avoid rewarding stem contact.
+                patch_centers.append([center + 0.05 * length * component
+                                      for center, component in zip(lever["origin_xyz"], axis)])
+                patch_sizes.append([size * (1 - 0.30 * abs(component))
+                                    for size, component in zip(lever["size"], axis)])
+            target_path = Path(os.environ["DOOROPENING_PULL_PREGRASP_TARGETS"])
+            with target_path.open() as stream:
+                pregrasp_targets = json.load(stream)
+            ordered_targets = [pregrasp_targets[Path(path).parent.name] for path in door_asset_paths]
+            offsets = [target["offset_door_m"] for target in ordered_targets]
+            orientations = [target["quat_door_wxyz"] for target in ordered_targets]
+            self._task_pregrasp_offset = torch.tensor(
+                offsets, dtype=torch.float32, device=self.device
+            )[self.env_asset_indices]
+            self._task_pregrasp_quat = torch.tensor(
+                orientations, dtype=torch.float32, device=self.device
+            )[self.env_asset_indices]
+            grasp_orientations = [target["grasp_quat_door_wxyz"] for target in ordered_targets]
+            self._task_grasp_quat = torch.tensor(
+                grasp_orientations, dtype=torch.float32, device=self.device
+            )[self.env_asset_indices]
+            with target_path.with_name("unlatch_targets.json").open() as stream:
+                unlatch_targets = json.load(stream)
+            ordered_unlatch = [unlatch_targets[Path(path).parent.name] for path in door_asset_paths]
+            for field, attribute in (
+                ("wrist_handle_pos_m", "_task_unlatch_wrist_pos"),
+                ("wrist_handle_quat_wxyz", "_task_unlatch_wrist_quat"),
+            ):
+                target = torch.tensor(
+                    [entry[field] for entry in ordered_unlatch],
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                setattr(self, attribute, target[self.env_asset_indices])
+            self._task_press_point = torch.tensor(press_points, device=self.device)[self.env_asset_indices]
+            self._task_finger_indices = self.robot.find_bodies(
+                ["panda_leftfinger", "panda_rightfinger"], preserve_order=True
+            )[0]
+            self._task_tip_offset = self._task_press_point.new_tensor((0.0, 0.0, 0.045))
+            self._task_bar_offset = torch.tensor(centers, device=self.device)[self.env_asset_indices]
+            self._task_bar_axis = torch.tensor(axes, device=self.device)[self.env_asset_indices]
+            self._task_lever_patch_center = torch.tensor(
+                patch_centers, dtype=torch.float32, device=self.device
+            )[self.env_asset_indices]
+            self._task_lever_patch_half_size = 0.5 * torch.tensor(
+                patch_sizes, dtype=torch.float32, device=self.device
+            )[self.env_asset_indices]
+            self._task_pad_offset = self._task_bar_offset.new_tensor((0, 0, 0.1034)).expand_as(self._task_bar_offset)
+            self._task_jaw_axis = self._task_bar_offset.new_tensor((0, 1, 0)).expand_as(self._task_bar_offset)
         # Closed-door (joints=0) handle center per env, in the door "base" link frame. Precomputed
         # from the URDF (fix_base => static geometry), so the closed-handle anchor needs no sim
         # capture; see get_closed_handle_position_in_base_frame().
         self.closed_handle_pos_door_base = closed_handle_offsets_base.to(
             device=self.device, dtype=torch.float32
         )[self.env_asset_indices]
-        self.use_motion_ref = bool(getattr(self.cfg, "use_motion_ref", True))
+        self.use_motion_ref = not self.cfg.eureka_pull and bool(getattr(self.cfg, "use_motion_ref", True))
         env_to_file_map = self.env_asset_indices.detach().cpu().tolist()
         if self.use_motion_ref:
             from DoorOpening.motion.multi_motion_lib import ReferenceMotionManager
@@ -519,6 +599,32 @@ class DooropeningEnv(DirectRLEnv):
             float(self.cfg.door_panel_effort_limit_start_range_nm[1]),
             device=self.device,
         )
+        if self.cfg.eureka_pull:
+            if self.use_motion_ref:
+                raise ValueError("The pull curriculum requires use_motion_ref=False")
+            if not 0 <= self.cfg.pull_snapshot_reset_probability < 1:
+                raise ValueError("pull_snapshot_reset_probability must be in [0, 1)")
+            # Generate one approach-side starting pose per asset. A private CPU
+            # generator gives every DDP rank the same asset-indexed pose table.
+            generator = torch.Generator().manual_seed(self.cfg.pull_initial_pose_seed)
+            self._pull_initial_xy = torch.empty(self.num_door_assets, 2).uniform_(
+                -0.15, 0.15, generator=generator
+            ).to(self.device)
+            self._pull_start_stage = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+            self._pull_snapshot_capacity = self.cfg.pull_snapshot_capacity
+            if self._pull_snapshot_capacity < 1:
+                raise ValueError("pull_snapshot_capacity must be positive")
+            self._pull_snapshot_counts = torch.zeros(
+                (self.num_envs, len(self.cfg.pull_stages) - 1), dtype=torch.long, device=self.device
+            )
+            self._pull_elapsed_offset = torch.zeros_like(self._pull_start_stage)
+            self._pull_reset_weights = torch.full(
+                (len(self.cfg.pull_stages),),
+                self.cfg.pull_snapshot_reset_probability / (len(self.cfg.pull_stages) - 1),
+                device=self.device,
+            )
+            self._pull_reset_weights[0] = 1 - self.cfg.pull_snapshot_reset_probability
+            self._pull_stage_snapshots = {}
         self._dr_metrics_interval = max(int(self.cfg.dr_metrics_interval), 1)
         self._log_verbose_dr_metrics = bool(self.cfg.log_verbose_dr_metrics)
 
@@ -1504,10 +1610,28 @@ class DooropeningEnv(DirectRLEnv):
             )
 
     def _build_observations(self) -> dict:
+        if self.cfg.eureka_pull:
+            base, lever, pad_error, bar_axis, jaw_axis = self._pull_geometry()
+            fingers, block = self._pull_contacts()
+            contacts = torch.cat((fingers, block[:, None]), dim=1)
+            # Contact reporters are refreshed by physics after a reset.
+            contacts = contacts & (self.episode_length_buf[:, None] > 0)
+            door = self.door.data
+            stages = torch.nn.functional.one_hot(self._task_stage, len(self.cfg.pull_stages))
+            obs = torch.cat((
+                self.robot.data.joint_pos[:, self._robot_dof_idx],
+                self.robot.data.joint_vel[:, self._robot_dof_idx], self.robot_dof_targets,
+                base, lever - base, pad_error, bar_axis, jaw_axis,
+                door.joint_pos[:, self._door_joint_idx], door.joint_vel[:, self._door_joint_idx],
+                self._door_latch_hinge_threshold_rad[:, None], self._door_latch_is_locked[:, None],
+                contacts, stages,
+            ), dim=-1)
+            obs = torch.where(torch.isfinite(obs).all(dim=1, keepdim=True), obs, 0.0)
+            return {"policy": obs, "critic": obs}
+
         self._get_intermediate_values()
         self.joint_pos = self.robot.data.joint_pos
         self.joint_vel = self.robot.data.joint_vel
-
         door_to_base_link_pos = world_to_local(
             self.door_link_pos,
             self.robot_base_body_pos,
@@ -2159,6 +2283,15 @@ class DooropeningEnv(DirectRLEnv):
         # robot bodies whose combined filtered contact force exceeds the threshold.
         base_door_force_norm = self._stacked_self_contact_force_norm(BASE_DOOR_SENSOR_NAMES)
         base_door_contact_count = (base_door_force_norm > self.cfg.base_door_contact_force_threshold).sum(dim=-1)
+        if self.cfg.eureka_pull:
+            # Once the panel is open, supporting it with the chassis is intentional.
+            # Keep penalties for frame and handle contact during the handoff.
+            other_forces = torch.stack([
+                torch.nan_to_num(self.scene.sensors[name].data.force_matrix_w[:, 0, (0, 2), :]).norm(dim=-1).amax(dim=1)
+                for name in BASE_DOOR_SENSOR_NAMES
+            ], dim=1)
+            forbidden_count = (other_forces > self.cfg.base_door_contact_force_threshold).sum(dim=1)
+            base_door_contact_count = torch.where(self._task_stage >= 5, forbidden_count, base_door_contact_count)
         weighted_base_door_contact_penalty = self.base_door_contact_penalty_w * base_door_contact_count.to(dtype=base_door_force_norm.dtype)
         self.extras["error/base_door_contact_penalty"] = weighted_base_door_contact_penalty.mean().item()
         self.extras["stats/base_door_contact_frac"] = float(
@@ -2216,10 +2349,331 @@ class DooropeningEnv(DirectRLEnv):
             + weighted_action_jerk_penalty
         )
 
-    def _get_rewards(self) -> torch.Tensor:
-        self._get_intermediate_values()
-        self._log_dr_metrics()
+    def _pull_geometry(self):
+        """Live geometry in door axes, with the closed panel center as the local origin."""
+        robot, door = self.robot.data, self.door.data
+        frame = quat_conjugate(door.root_quat_w)
+        center = self._task_door_bbox.mean(dim=1)
+        base = quat_apply(frame, robot.body_pos_w[:, self._robot_base_body_link_idx] - door.root_pos_w) - center
+        hand_q = robot.body_quat_w[:, self._task_palm_idx]
+        pad_w = robot.body_pos_w[:, self._task_palm_idx] + quat_apply(hand_q, self._task_pad_offset)
+        handle_q = door.body_quat_w[:, self._task_handle_idx]
+        lever_w = door.body_pos_w[:, self._task_handle_idx] + quat_apply(handle_q, self._task_bar_offset)
+        lever = quat_apply(frame, lever_w - door.root_pos_w) - center
+        pad_error = quat_apply(frame, lever_w - pad_w)
+        bar_axis = quat_apply(frame, quat_apply(handle_q, self._task_bar_axis))
+        jaw_axis = quat_apply(frame, quat_apply(hand_q, self._task_jaw_axis))
+        return base, lever, pad_error, bar_axis, jaw_axis
 
+    def _pull_contacts(self):
+        # Keep the opposing fingers separate. Their force vectors cancel in a balanced grasp.
+        matrix = self.scene.sensors["contact_forces_door2"].data.force_matrix_w
+        finger_forces = torch.nan_to_num(matrix[:, 0, 1:3]).norm(dim=-1)
+        fingers = finger_forces > self.cfg.handle_contact_force_threshold
+        panel_force = torch.stack([
+            torch.nan_to_num(self.scene.sensors[name].data.force_matrix_w[:, 0, 1]).norm(dim=-1)
+            for name in BASE_DOOR_SENSOR_NAMES
+        ], dim=1)
+        return fingers, (panel_force > self.cfg.base_door_contact_force_threshold).any(dim=1)
+
+    def _advance_pull_task(self):
+        """Evaluate the post-physics state once, before IsaacLab requests rewards and resets."""
+        base, lever, pad_error, bar_axis, jaw_axis = self._pull_geometry()
+        fingers, block = self._pull_contacts()
+        touch = fingers.any(dim=1)
+        panel_matrix = self.scene.sensors["contact_forces_door_panel"].data.force_matrix_w[:, 0]
+        panel_force = torch.nan_to_num(panel_matrix).norm(dim=-1).amax(dim=1)
+        panel_load = ((panel_force - 2.0) / 18.0).clamp(0, 1)
+        distance = pad_error.norm(dim=1)
+        alignment = (1 - (bar_axis * jaw_axis).sum(dim=1).abs()).clamp(0, 1)
+        # Engage the lever with the fixed-open fingers, as in the pull planner.
+        handle_angle = self.door.data.joint_pos[:, self._door_hinge_joint_idx]
+        press = (handle_angle / self._door_latch_hinge_threshold_rad.clamp_min(0.05)).clamp(0, 1)
+        opening = self.door.data.joint_pos[:, self._door_board_joint_idx]
+        swing = (opening / self.cfg.pull_open_angle).clamp(0, 1)
+        # Door +x is the far side. Approach from -x with room for the panel to swing.
+        # Closed handle anchor is expressed in the door base frame; base and
+        # the stored panel bounds use that same frame and origin.
+        closed_lever = self.closed_handle_pos_door_base - self._task_door_bbox.mean(dim=1)
+        near_base = closed_lever[:, :2].clone()
+        near_base[:, 0] -= 0.72
+        near_base[:, 1] -= 0.25
+        stance_error = base[:, :2] - near_base
+        live_stance_x = base[:, 0] - (lever[:, 0] - 0.72)
+        base_error = stance_error.norm(dim=1)
+        stance = torch.exp(-base_error / 0.18)
+        stance_ready = (stance_error.abs() < 0.13).all(dim=1)
+        # The canonical spawn faces the door. Score rotation relative to that heading.
+        yaw_idx = self._robot_base_dof_idx[0]
+        yaw_delta = self.robot.data.joint_pos[:, yaw_idx] - self.robot.data.default_joint_pos[:, yaw_idx]
+        heading = yaw_delta.cos()
+        facing_door = heading >= math.cos(math.radians(45.0))
+        arm_pos = self.robot.data.joint_pos[:, self._robot_arm_dof_idx]
+        arm_rest = self.robot.data.default_joint_pos[:, self._robot_arm_dof_idx]
+        arm_error = (arm_pos - arm_rest).abs().amax(dim=1)
+        base_speed = self.robot.data.joint_vel[:, self._robot_base_dof_idx]
+        base_settled = (base_speed[:, 1:].norm(dim=1) <= 0.10) & (base_speed[:, 0].abs() <= 0.20)
+        # The planner's wrist targets refer to panda_hand in world axes.
+        # Convert its nominal world yaw (-0.8*pi) into the door frame (yaw pi).
+        stage = self._task_stage
+        unlatch = stage == 3
+        wrist = quat_mul(
+            quat_conjugate(self.door.data.root_quat_w),
+            self.robot.data.body_quat_w[:, self._pull_wrist_idx],
+        )
+        hard_stop = self.door.data.joint_pos_limits[:, self._door_hinge_joint_idx].abs().amin(dim=1)
+        press_pitch = 0.85 * (handle_angle / hard_stop.clamp_min(0.05)).clamp(0, 1)
+        # Compare directly to the planner's panda_hand targets. The planner
+        # describes offsets in world axes at a door yaw of pi, so flip XY.
+        wrist_roll = torch.full_like(handle_angle, math.pi / 2)
+        wrist_yaw = torch.full_like(handle_angle, 0.2 * math.pi)
+        neutral_target = quat_from_euler_xyz(wrist_roll, torch.zeros_like(press_pitch), wrist_yaw)
+        press_target = quat_from_euler_xyz(wrist_roll + 0.27, press_pitch, wrist_yaw)
+        neutral_error = 2 * (wrist * neutral_target).sum(dim=1).abs().clamp(0, 1).acos()
+        press_error = 2 * (wrist * press_target).sum(dim=1).abs().clamp(0, 1).acos()
+        pregrasp_error = 2 * (wrist * self._task_pregrasp_quat).sum(dim=1).abs().clamp(0, 1).acos()
+        grasp_error = 2 * (wrist * self._task_grasp_quat).sum(dim=1).abs().clamp(0, 1).acos()
+        wrist_error = torch.where(stage == 1, pregrasp_error, neutral_error)
+        wrist_error = torch.where(stage == 2, grasp_error, wrist_error)
+        wrist_error = torch.where(unlatch, press_error, wrist_error)
+        wrist_xyz = quat_apply(
+            quat_conjugate(self.door.data.root_quat_w),
+            self.robot.data.body_pos_w[:, self._pull_wrist_idx] - self.door.data.root_pos_w,
+        ) - self._task_door_bbox.mean(dim=1)
+        pregrasp_xyz = closed_lever + self._task_pregrasp_offset
+        grasp_xyz = closed_lever + wrist_xyz.new_tensor((-0.065, 0.004, 0.02))
+        press_fraction = press_pitch / 0.85
+        press_xyz = grasp_xyz + press_fraction[:, None] * wrist_xyz.new_tensor((0.0, -0.005, -0.06))
+        pregrasp_wrist_distance = (wrist_xyz - pregrasp_xyz).norm(dim=1)
+        grasp_wrist_distance = (wrist_xyz - grasp_xyz).norm(dim=1)
+        press_wrist_distance = (wrist_xyz - press_xyz).norm(dim=1)
+        grasp_alignment = 1 / (1 + grasp_error / 0.35)
+        pregrasp_alignment = 1 / (1 + pregrasp_error / 0.35)
+        pregrasp_pose = 1 / (1 + pregrasp_wrist_distance / 0.10) + 2 * pregrasp_alignment
+        robot, door = self.robot.data, self.door.data
+        press_point_w = door.body_pos_w[:, self._task_handle_idx] + quat_apply(
+            door.body_quat_w[:, self._task_handle_idx], self._task_press_point
+        )
+        finger_q = robot.body_quat_w[:, self._task_finger_indices]
+        tip_w = robot.body_pos_w[:, self._task_finger_indices] + quat_apply(
+            finger_q, self._task_tip_offset.expand_as(finger_q[..., :3])
+        )
+        finger_tip_distance = (tip_w - press_point_w[:, None]).norm(dim=-1)
+        tip_distance = finger_tip_distance.amin(dim=1)
+        # Use the signed position across the finger gap to distinguish a
+        # straddled lever from one just outside either fingertip.
+        tip_span = tip_w[:, 1] - tip_w[:, 0]
+        tip_span_sq = tip_span.square().sum(dim=1)
+        point_from_left = press_point_w - tip_w[:, 0]
+        gap_fraction = (point_from_left * tip_span).sum(dim=1) / tip_span_sq.clamp_min(1e-8)
+        gap_offset = (point_from_left - gap_fraction[:, None] * tip_span).norm(dim=1)
+        from_center = (press_point_w - tip_w.mean(dim=1)).norm(dim=1)
+        lever_between_tips = (
+            (tip_span_sq > 1e-8) & (gap_fraction >= 0.20) & (gap_fraction <= 0.80) & (gap_offset < 0.02)
+        )
+        # Measure proximity to the physical lever box in the moving handle frame.
+        handle_q = door.body_quat_w[:, self._task_handle_idx]
+        handle_p = door.body_pos_w[:, self._task_handle_idx]
+        handle_inverse = quat_conjugate(handle_q)[:, None, :].expand(-1, 2, -1)
+        tip_handle_local = quat_apply(handle_inverse, tip_w - handle_p[:, None])
+        patch_outside = (
+            (tip_handle_local - self._task_lever_patch_center[:, None]).abs()
+            - self._task_lever_patch_half_size[:, None]
+        ).clamp_min(0)
+        patch_distance = patch_outside.norm(dim=-1)
+        tip_box_distance = patch_distance.amin(dim=1)
+        contact_proximity = 1 / (1 + tip_box_distance / 0.02)
+        grasp_pose = self.cfg.pull_grasp_patch_weight * contact_proximity + grasp_alignment
+        inverse_handle_q = handle_inverse[:, 0]
+        wrist_local = quat_apply(
+            inverse_handle_q, robot.body_pos_w[:, self._pull_wrist_idx] - handle_p
+        )
+        wrist_local_quat = quat_mul(inverse_handle_q, robot.body_quat_w[:, self._pull_wrist_idx])
+        position_error = (wrist_local - self._task_unlatch_wrist_pos).norm(dim=1)
+        angle_error = 2 * (wrist_local_quat * self._task_unlatch_wrist_quat).sum(dim=1).abs().clamp(0, 1).acos()
+        endpoint_alignment = 0.5 / (1 + position_error / 0.05) + 0.5 / (1 + angle_error / 0.35)
+        press_pose = 4 * contact_proximity + self.cfg.pull_unlatch_endpoint_weight * (
+            0.25 + 0.75 * contact_proximity
+        ) * endpoint_alignment
+        pregrasp_yaw_error = yaw_delta - 0.30
+        pregrasp_yaw_error = torch.atan2(pregrasp_yaw_error.sin(), pregrasp_yaw_error.cos())
+        unlatch_yaw_error = torch.atan2(yaw_delta.sin(), yaw_delta.cos())
+        yaw_error = torch.where(unlatch, unlatch_yaw_error, pregrasp_yaw_error)
+        yaw_score = torch.exp(-(pregrasp_yaw_error / 0.35).square())
+        press_yaw_score = torch.exp(-(unlatch_yaw_error / 0.35).square())
+        chassis_q = self.robot.data.body_quat_w[:, self._robot_base_body_link_idx]
+        chassis_up_z = 1 - 2 * chassis_q[:, 1:3].square().sum(dim=1)
+        chassis_tilt = chassis_up_z.clamp(-1, 1).acos()
+        stable = (yaw_error.abs() < 0.35) & (chassis_tilt < 0.14) & base_settled
+        patch_contacts = fingers & (patch_distance <= 0.02)
+        close_finger_contact = patch_contacts.any(dim=1)
+        lever_press_contact = close_finger_contact & (panel_force <= 2.0)
+        relative_wrist_angular_speed = (
+            robot.body_ang_vel_w[:, self._pull_wrist_idx] - door.body_ang_vel_w[:, self._task_handle_idx]
+        ).norm(dim=1)
+        wrist_steadiness = 1 / (1 + (relative_wrist_angular_speed / 1.0).square())
+        patch_finger_count = patch_contacts.float().sum(dim=1)
+        patch_bilateral_contact = patch_contacts.all(dim=1).float()
+        grasp_potential = 0.25 * patch_finger_count + 0.75 * patch_bilateral_contact
+        grasp_shaping = (
+            0.12 * contact_proximity * close_finger_contact
+            + 0.05 * patch_finger_count + 0.25 * patch_bilateral_contact
+        )
+        engagement = contact_proximity * close_finger_contact * (0.35 + 0.65 * patch_bilateral_contact)
+        early_pull = ((0.50 - opening) / 0.20).clamp(0, 1)
+        pull_stance = torch.exp(-(live_stance_x.abs() / 0.18))
+        handoff_target = torch.stack((base[:, 0] + 0.35, base[:, 1]), dim=1)
+        handoff = 1 / (1 + 3 * handoff_target.norm(dim=1))
+        progress, lateral = base[:, 0], base[:, 1].abs()
+        half_width = (self._task_door_bbox[:, 1, 1] - self._task_door_bbox[:, 0, 1]) / 2
+        inside = lateral < half_width - self.cfg.pull_edge_clearance
+        entered = (progress >= 0) & inside
+        exit_progress = (1 - (self.cfg.pull_exit_distance - progress).clamp_min(0)).clamp(0, 1)
+        # Positions and bounded angular progress give directional increments, including
+        # negative reward for undoing progress. There is no per-step payment for waiting.
+        potentials = torch.stack((
+            1 / (1 + 2 * base_error) + 0.5 / (1 + 4 * arm_error) + 0.75 * heading,
+            pregrasp_pose + 0.5 * yaw_score + stance,
+            grasp_potential + 0.5 * yaw_score + stance + grasp_pose,
+            0.75 * engagement + stance + press_pose + 0.5 * press_yaw_score,
+            2 * swing + pull_stance + early_pull * (contact_proximity + 0.75 * engagement),
+            handoff + swing + 0.5 * block,
+            (distance / 0.22).clamp(0, 1) + 0.5 * swing,
+            (progress + 1).clamp(0, 1) + 0.5 / (1 + 4 * lateral) + 0.35 * swing,
+            2 * exit_progress + 0.5 / (1 + 4 * lateral),
+        ), dim=1)
+        conditions = torch.stack((
+            stance_ready & (progress < -0.25) & (arm_error < 0.25),
+            (pregrasp_wrist_distance < 0.08) & stable & (panel_force <= 2.0),
+            lever_press_contact & stable,
+            lever_press_contact & ~self._door_latch_is_locked & (press > 0.92) & stable,
+            touch & (opening >= self.cfg.pull_open_angle),
+            block & (opening > 0.85) & (progress > -0.75) & (progress < 0.05),
+            ~touch & (distance > 0.14) & (opening > 0.72),
+            entered & (opening > 0.62),
+            (progress >= self.cfg.pull_exit_distance) & inside,
+        ), dim=1)
+        select = stage[:, None]
+        potential = potentials.gather(1, select).squeeze(1)
+        delta = torch.where(torch.isfinite(self._task_potential), potential - self._task_potential, 0.0)
+        gate = conditions.gather(1, select).squeeze(1) & ((stage >= 2) | facing_door)
+        self._task_gate_steps = torch.where(gate, self._task_gate_steps + 1, 0)
+        gate_steps_required = torch.where(unlatch, self.cfg.pull_press_hold_steps, 3)
+        complete = gate & ((stage >= 4) | (self._task_gate_steps >= gate_steps_required))
+        self._task_stage_steps.add_(1)
+        stage_timeout = (self._task_stage_steps >= self._task_stage_limits[stage]) & ~complete
+        last_stage = len(self.cfg.pull_stages) - 1
+        self._task_success = complete & (stage == last_stage)
+        # Approaching from the far side or bypassing the jamb cannot satisfy the crossing.
+        bypass = (progress >= 0) & ~inside
+        premature = (progress > 0.10) & (stage < 7)
+        escaped = (base[:, :2].norm(dim=1) > 2.8)
+        valid = torch.isfinite(potentials).all(dim=1)
+        for asset in (self.robot, self.door):
+            valid &= torch.isfinite(asset.data.root_state_w).all(dim=1)
+            valid &= torch.isfinite(asset.data.joint_pos).all(dim=1)
+            valid &= torch.isfinite(asset.data.joint_vel).all(dim=1)
+        valid &= torch.isfinite(self.robot_dof_targets).all(dim=1)
+        valid &= torch.isfinite(self._door_latch_hinge_threshold_rad)
+        self.extras["task/invalid_state_fraction"] = (~valid).float().mean()
+        failure = bypass | premature | escaped | ~valid
+        self._task_success &= ~failure
+        advance = complete & ~failure & (stage < last_stage)
+        self._task_reward = (self.cfg.pull_progress_reward * delta + self.cfg.pull_stage_bonus * advance
+                             + self.cfg.pull_success_bonus * self._task_success - self.cfg.pull_failure_cost * failure)
+        engagement_stage_weight = (stage == 2).float() + (stage == 3).float()
+        engagement_stage_weight += (stage == 4).float() * early_pull
+        self._task_reward += torch.where(~failure, engagement_stage_weight * grasp_shaping, 0.0)
+        # The latch unlocks on increasing handle angle. Pay only a new peak
+        # during verified handle contact, so repeated taps cannot farm reward.
+        pressing = ((stage == 2) | (stage == 3)) & lever_press_contact & stable & ~failure
+        press_gain = torch.where(pressing, (press - self._pull_press_peak).clamp_min(0), 0.0)
+        self._pull_press_peak += press_gain
+        self._task_reward += 30.0 * press_gain
+        # Pay only for a new best continuous hold. A slip resets the streak, but
+        # replaying the same hold duration earns no extra bonus.
+        holding_press = unlatch & gate & ~failure
+        hold_steps = self._task_gate_steps.clamp_max(self.cfg.pull_press_hold_steps)
+        hold_gain = torch.where(holding_press, (hold_steps - self._pull_hold_peak).clamp_min(0), 0)
+        self._pull_hold_peak += hold_gain
+        hold_reward = self.cfg.pull_press_hold_bonus * hold_gain * wrist_steadiness / self.cfg.pull_press_hold_steps
+        self._task_reward += torch.where(holding_press, hold_reward, 0.0)
+        unlatch_count = unlatch.sum().clamp_min(1)
+        self.extras["task/unlatch_hold_fraction"] = holding_press.sum() / unlatch_count
+        self.extras["task/unlatch_hold_steps"] = torch.where(unlatch, hold_steps, 0).sum() / unlatch_count
+        self.extras["task/unlatch_hold_reward"] = torch.where(holding_press, hold_reward, 0.0).sum() / unlatch_count
+        self.extras["task/unlatch_relative_wrist_speed_rad_s"] = (
+            torch.where(unlatch, relative_wrist_angular_speed, 0.0).sum() / unlatch_count
+        )
+        early_hand_stage = (stage >= 1) & (stage <= 3)
+        self._task_reward -= 0.35 * panel_load * early_hand_stage
+        self.extras["task/early_finger_panel_contact_fraction"] = (
+            (early_hand_stage & (panel_force > 2.0)).sum() / early_hand_stage.sum().clamp_min(1)
+        )
+        self.extras["task/early_finger_panel_force_n"] = (
+            (panel_force * early_hand_stage).sum() / early_hand_stage.sum().clamp_min(1)
+        )
+        self._task_reward = torch.where(valid, self._task_reward, -self.cfg.pull_failure_cost)
+        self.extras["task/eligible_lever_press_fraction"] = (
+            pressing.sum() / ((stage == 2) | (stage == 3)).sum().clamp_min(1)
+        )
+        self.extras["task/wrist_error_rad"] = wrist_error.mean()
+        self.extras["task/fingertip_press_distance_m"] = (
+            (tip_distance * early_hand_stage).sum() / early_hand_stage.sum().clamp_min(1)
+        )
+        self.extras["task/chassis_tilt_rad"] = chassis_tilt.mean()
+        self.extras["task/chassis_stable_fraction"] = stable.float().mean()
+        self.extras["task/grasp_press_progress"] = press_gain.mean()
+        target_distance = torch.where(unlatch, press_wrist_distance, grasp_wrist_distance)
+        target_distance = torch.where(stage == 1, pregrasp_wrist_distance, target_distance)
+        self.extras["task/wrist_target_distance_m"] = target_distance.mean()
+        grasp_stage = (stage == 2).float()
+        grasp_count = grasp_stage.sum().clamp_min(1)
+        self.extras["task/grasp_distance"] = (distance * grasp_stage).sum() / grasp_count
+        self.extras["task/grasp_touch_fraction"] = (touch * grasp_stage).sum() / grasp_count
+        hand_stage = (stage == 2) | unlatch
+        hand_count = hand_stage.sum().clamp_min(1)
+        self.extras["task/lever_between_tips_fraction"] = (lever_between_tips & hand_stage).sum() / hand_count
+        self.extras["task/lever_to_tip_midpoint_m"] = torch.where(hand_stage, from_center, 0.0).sum() / hand_count
+        self.extras["task/grasp_gate_fraction"] = ((lever_press_contact & stable) * grasp_stage).sum() / grasp_count
+        self.extras["task/grasp_tip_lever_patch_distance_m"] = torch.where(
+            grasp_stage > 0, tip_box_distance, 0.0
+        ).sum() / grasp_count
+        self.extras["task/grasp_lever_patch_proximity"] = torch.where(
+            grasp_stage > 0, contact_proximity, 0.0
+        ).sum() / grasp_count
+        self.extras["task/grasp_alignment_fraction"] = ((alignment > 0.35) * grasp_stage).sum() / grasp_count
+        self.extras["task/grasp_distance_fraction"] = ((distance < 0.06) * grasp_stage).sum() / grasp_count
+        self.extras["task/grasp_stance_fraction"] = (stance_ready * grasp_stage).sum() / grasp_count
+        self.extras["task/grasp_settled_fraction"] = (base_settled * grasp_stage).sum() / grasp_count
+        self.extras["task/grasp_two_finger_fraction"] = (fingers.all(dim=1) * grasp_stage).sum() / grasp_count
+        self._task_gate_steps.masked_fill_(advance, 0)
+        self._task_stage_steps -= torch.where(advance, self._task_stage_limits[stage], 0)
+        stage.add_(advance.long())
+        self._task_potential = potentials.gather(1, stage[:, None]).squeeze(1)
+        elapsed = self.episode_length_buf + self._pull_elapsed_offset
+        timeout = stage_timeout | (elapsed >= self.max_trial_steps - 1)
+        self._capture_pull_stage(torch.nonzero(advance & ~timeout, as_tuple=False).flatten())
+        self.extras["task/stance_error_m"] = base_error.mean()
+        self.extras["task/reach_distance"] = distance.mean()
+        self.extras["task/panel_angle_rad"] = opening.mean()
+        self.extras["task/handle_press_fraction"] = press.mean()
+        for idx, name in enumerate(self.cfg.pull_stages):
+            self.extras[f"task/stage_{name}_fraction"] = (stage == idx).float().mean()
+        return self._task_success | failure, timeout & valid
+
+    def _get_rewards(self) -> torch.Tensor:
+        self._log_dr_metrics()
+        if self.cfg.eureka_pull:
+            penalties = self._compute_penalties()
+            self.episode_reached_last_frame |= self._task_success
+            self._update_success_metrics()
+            reward = self._task_reward - self.cfg.pull_penalty_scale * penalties
+            finite = torch.isfinite(reward)
+            self.extras["task/invalid_reward_fraction"] = (~finite).float().mean()
+            return torch.where(finite, reward, -self.cfg.pull_failure_cost)
+
+        self._get_intermediate_values()
         key_body_pos_err, key_body_quat_err, door_err, base_joint_pos_err, arm_joint_pos_err, gripper_joint_pos_err, arx_joint_pos_err, base_joint_vel_err, arm_joint_vel_err = compute_tracking_error(
             robot_key_body_pos = self.robot_key_body_pos,
             robot_key_body_quat = self.robot_key_body_quat,
@@ -2435,7 +2889,12 @@ class DooropeningEnv(DirectRLEnv):
 
         return final_reward
 
+    def _pull_crossing_success(self):
+        return self._task_success
+
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.cfg.eureka_pull:
+            return self._advance_pull_task()
         reached_last_frame = self._get_reached_last_frame_mask()
         time_out = (self.episode_length_buf >= self.max_trial_steps - 1) | reached_last_frame
         if not self.early_stopping:
@@ -2527,9 +2986,98 @@ class DooropeningEnv(DirectRLEnv):
         self.extras["diag/key_body_names"] = list(self._robot_key_body_names)
         return fail_robot_drift | fail_door_drift, time_out
 
+    _pull_controller_fields = (
+        "robot_dof_targets", "applied_robot_dof_targets", "_last_actual_robot_pd_targets",
+        "_prev_action", "_prev_prev_action", "_action_latency_buf", "_action_target_history",
+        "_base_velocity_history", "_base_velocity_target", "_episode_arm_target_bias",
+        "_door_latch_is_locked", "_door_latch_hinge_threshold_rad", "_door_handle_effort_limits",
+        "_door_panel_effort_limits", "_door_nominal_joint_stiffness", "_door_nominal_joint_damping",
+        "_pull_press_peak", "_pull_hold_peak",
+    )
+
+    def _capture_pull_stage(self, env_ids: torch.Tensor):
+        """Save policy-reached states in a ring for each environment and stage."""
+        if not env_ids.numel() or self.cfg.pull_snapshot_reset_probability == 0:
+            return
+        sources = env_ids
+        stage_index = self._task_stage[sources] - 1
+        counts = self._pull_snapshot_counts[sources, stage_index]
+        slots = (sources * self._pull_snapshot_counts.shape[1] + stage_index)
+        slots = slots * self._pull_snapshot_capacity + counts.remainder(self._pull_snapshot_capacity)
+        samples = {name: getattr(self, name)[sources] for name in self._pull_controller_fields}
+        samples["elapsed"] = (self.episode_length_buf + self._pull_elapsed_offset)[sources]
+        samples["stage_steps"] = self._task_stage_steps[sources]
+        for name, asset in (("robot", self.robot), ("door", self.door)):
+            samples[name + "_q"] = asset.data.joint_pos[sources]
+            samples[name + "_qd"] = asset.data.joint_vel[sources]
+            root = asset.data.root_state_w[sources].clone()
+            root[:, :3] -= self.scene.env_origins[sources]
+            samples[name + "_root"] = root
+        for name, values in samples.items():
+            if name not in self._pull_stage_snapshots:
+                self._pull_stage_snapshots[name] = values.new_empty(
+                    (self._pull_snapshot_counts.numel() * self._pull_snapshot_capacity, *values.shape[1:])
+                )
+            self._pull_stage_snapshots[name][slots] = values
+        self._pull_snapshot_counts[sources, stage_index] += 1
+
+    def _restore_pull_stage(self, env_ids: torch.Tensor):
+        self._pull_start_stage[env_ids] = 0
+        probability = self.cfg.pull_snapshot_reset_probability
+        if probability == 0 or not self._pull_stage_snapshots:
+            return
+        counts = self._pull_snapshot_counts[env_ids]
+        available = torch.cat((torch.ones_like(counts[:, :1], dtype=torch.bool), counts > 0), dim=1)
+        selected = torch.multinomial(available * self._pull_reset_weights, 1).flatten()
+        replay = selected > 0
+        ids = env_ids[replay]
+        if not ids.numel():
+            return
+        stage_index = selected[replay] - 1
+        sample_counts = self._pull_snapshot_counts[ids, stage_index].clamp_max(self._pull_snapshot_capacity)
+        sample = (torch.rand(len(ids), device=self.device) * sample_counts).long()
+        slots = (ids * counts.shape[1] + stage_index) * self._pull_snapshot_capacity + sample
+        cache = self._pull_stage_snapshots
+        self._pull_elapsed_offset[ids] = cache["elapsed"][slots]
+        self._task_stage_steps[ids] = cache["stage_steps"][slots]
+        for name, asset in (("robot", self.robot), ("door", self.door)):
+            root = cache[name + "_root"][slots]
+            root[:, :3] += self.scene.env_origins[ids]
+            asset.write_root_pose_to_sim(root[:, :7], ids)
+            asset.write_root_velocity_to_sim(root[:, 7:], ids)
+            asset.write_joint_state_to_sim(cache[name + "_q"][slots], cache[name + "_qd"][slots], env_ids=ids)
+        for name in self._pull_controller_fields:
+            getattr(self, name)[ids] = cache[name][slots]
+        self.robot.set_joint_position_target(
+            self._last_actual_robot_pd_targets[ids], joint_ids=self._robot_dof_idx, env_ids=ids
+        )
+        if self.base_control_mode == "velocity":
+            self.robot.set_joint_velocity_target(
+                self._base_velocity_target[ids], joint_ids=self._robot_base_dof_idx, env_ids=ids
+            )
+        self._apply_door_handle_effort_limits(ids)
+        self._apply_door_latch_settings(ids)
+        self._pull_start_stage[ids] = self._task_stage[ids] = stage_index + 1
+
     def _reset_idx(self, env_ids: Sequence[int] | None):
         if env_ids is None:
             env_ids = self.robot._ALL_INDICES
+
+        # Count only finished episodes, before the simulator or curriculum resets their state.
+        if hasattr(self, "_pull_episode_totals") and hasattr(self, "_pull_start_stage"):
+            lengths = self.episode_length_buf[env_ids]
+            completed = lengths > 0
+            stage = self._pull_start_stage[env_ids]
+            success = self._pull_crossing_success()[env_ids] & completed
+            normal = completed & (stage == 0)
+            reached = normal[:, None] & (
+                self._task_stage[env_ids, None] >= self._pull_episode_stage_ids
+            )
+            outcomes = torch.cat(
+                (torch.stack((completed.long(), success.long(), lengths), dim=1), reached.long()),
+                dim=1,
+            )
+            self._pull_episode_totals.index_add_(0, stage, outcomes)
 
         arm_target_bias_scale = float(self._current_custom_param("pd_targets", "arm_target_bias_scale"))
         self._episode_arm_target_bias[env_ids] = arm_target_bias_scale * self._arm_target_bias_max * (
@@ -2584,7 +3132,12 @@ class DooropeningEnv(DirectRLEnv):
 
             self.joint_pos[env_ids] = self.robot.data.default_joint_pos[env_ids]
             self.joint_vel[env_ids] = self.robot.data.default_joint_vel[env_ids]
-            self._apply_spawn_noise(env_ids)
+            if self.cfg.eureka_pull:
+                idx = self._robot_base_xy_dof_idx
+                xy = self._pull_initial_xy[self.env_asset_indices[env_ids]]
+                self.joint_pos[env_ids[:, None], idx] += xy
+            else:
+                self._apply_spawn_noise(env_ids)
             if self.fixed_arx_pose and self.num_arx_joints > 0:
                 self.joint_pos[env_ids[:, None], self._robot_arx_dof_idx[None, :]] = (
                     self._robot_arx_tuck_joint_pos_target.to(self.joint_pos).unsqueeze(0)
@@ -2621,6 +3174,16 @@ class DooropeningEnv(DirectRLEnv):
             self._prev_action[env_ids] = 0.0
             self._prev_prev_action[env_ids] = 0.0
             self.episode_reached_last_frame[env_ids] = False
+            if self.cfg.eureka_pull:
+                self._task_stage[env_ids] = 0
+                self._task_gate_steps[env_ids] = 0
+                self._pull_press_peak[env_ids] = 0
+                self._pull_hold_peak[env_ids] = 0
+                self._task_stage_steps[env_ids] = 0
+                self._pull_elapsed_offset[env_ids] = 0
+                self._task_potential[env_ids] = float("nan")
+                self._task_success[env_ids] = False
+                self._task_reward[env_ids] = 0
             self.episode_x5_collided[env_ids] = False
             self.episode_franka_box_collided[env_ids] = False
             super()._reset_idx(env_ids)
@@ -2629,6 +3192,9 @@ class DooropeningEnv(DirectRLEnv):
             self._sample_door_panel_effort_limits(env_ids)
             self._refresh_nominal_door_joint_gains(env_ids)
             self._reset_door_latch(env_ids, door_joint_pos)
+            if self.cfg.eureka_pull:
+                self._last_actual_robot_pd_targets[env_ids] = self.robot_dof_targets[env_ids]
+                self._restore_pull_stage(env_ids)
             return
 
         reset_frame_idx, self.prob_get_first_key_frame = self.ref_motion_lib.reset(

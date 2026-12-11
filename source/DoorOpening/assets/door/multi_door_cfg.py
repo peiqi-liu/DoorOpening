@@ -198,6 +198,17 @@ def _collect_multi_family_assets():
         raise ValueError("DOOROPENING_MULTI_DOOR_ASSET_LIMIT must be >= 0 (0 means unlimited).")
     for family_name, family_folder in door_family_base_folders.items():
         paths = sorted(glob.glob(os.path.join(family_folder, "**/mobility.urdf"), recursive=True))
+        if os.environ.get("DOOROPENING_PULL_TASK_REWARD") == "1":
+            pull_paths = []
+            for path in paths:
+                with open(os.path.join(os.path.dirname(path), "variant_meta.json")) as meta:
+                    variant = json.load(meta)
+                    if (
+                        variant["target_properties"]["opening_direction"] == "pull"
+                        and variant["actual_properties"]["handle_side"] == "min"
+                    ):
+                        pull_paths.append(path)
+            paths = pull_paths
         if len(paths) == 0:
             raise FileNotFoundError(f"No mobility.urdf files found under {family_folder}")
         if asset_limit:

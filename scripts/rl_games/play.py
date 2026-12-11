@@ -681,7 +681,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     concate_obs_groups = agent_cfg["params"]["env"].get("concate_obs_groups", True)
 
     # Serialize URDF-to-USD conversion across ranks before all workers build the same shared assets.
-    preconvert_shared_urdf_assets()
+    preconvert_shared_urdf_assets(door_configs=env_cfg.door_cfg)
 
     if track_pointcloud_camera and hasattr(env_cfg, "pointcloud_render_mode"):
         env_cfg.pointcloud_render_mode = "depth"
@@ -712,7 +712,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
     play_env = env.unwrapped
-    play_env.ref_motion_lib.reset_from_start = True
+    if play_env.ref_motion_lib is not None:
+        play_env.ref_motion_lib.reset_from_start = True
     play_env.early_stopping = args_cli.enable_early_stopping
     print(f"[INFO] Play early stopping enabled: {play_env.early_stopping}")
 

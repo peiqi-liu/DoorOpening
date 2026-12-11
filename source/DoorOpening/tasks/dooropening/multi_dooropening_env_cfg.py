@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import inspect
+import os
 
 import torch
 
@@ -950,6 +951,31 @@ class DooropeningEnvCfg(DirectRLEnvCfg):
         + len(base_joints)
         + len(arm_joints)
     )
+    pull_snapshot_capacity: int = 8  # Per simulator environment and destination stage.
+    pull_snapshot_reset_probability: float = float(os.environ.get("DOOROPENING_PULL_SNAPSHOT_RESET_PROB", "0.5"))
+    pull_initial_pose_seed: int = 42
+    eureka_pull = os.environ.get("DOOROPENING_PULL_TASK_REWARD") == "1"
+    pull_stages = ("approach", "pregrasp", "grasp", "unlatch", "swing", "block", "release", "enter", "traverse")
+    # Policy steps at 15 Hz, in pull_stages order. Based on the Vision9
+    # 1,440-frame DoorMimic reference with about 13% overall slack.
+    pull_stage_limits = (20, 14, 14, 36, 82, 55, 73, 237, 79)
+    if eureka_pull:
+        episode_length_s = sum(pull_stage_limits) * decimation * sim_dt
+    pull_open_angle = 1.05  # radians of panel travel towards the robot
+    pull_edge_clearance = 0.15  # chassis center clearance from either jamb, in meters
+    pull_exit_distance = 0.40  # meters beyond the closed panel
+    pull_progress_reward = 20.0
+    pull_press_hold_steps = 8
+    pull_press_hold_bonus = 4.0
+    pull_grasp_patch_weight: float = 4.0
+    pull_unlatch_endpoint_weight: float = 1.0
+    pull_stage_bonus = 12.0
+    pull_success_bonus = 80.0
+    pull_failure_cost = 12.0
+    pull_penalty_scale = 0.05
+    if eureka_pull:
+        # Five spatial vectors, door angles/rates, latch threshold/lock, contacts, current stage.
+        observation_space = proprioception_observation_space + 15 + 2 * len(door_joint_names) + 2 + 3 + len(pull_stages)
     state_space = observation_space
     num_observations = observation_space
     num_states = state_space
@@ -1086,7 +1112,7 @@ class DooropeningEnvCfg(DirectRLEnvCfg):
     # We are slowly increasing our tolerance on base position drift and slowly only resettting the env from the first key frame
     # This variable is used to indicate when we stop increasing the tolerance and reset the env from the first key frame for the greatest probability
     reset_progress_total = 2.5e5  # Long reset curriculum
-    use_motion_ref = True
+    use_motion_ref = not eureka_pull
     # ADR should ramp faster than the reference-motion reset curriculum so physics randomization is not lagging behind.
     adr_reset_progress_total = 1e5  # Long active ADR ramp
 
