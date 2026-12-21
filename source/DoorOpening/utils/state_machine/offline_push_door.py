@@ -1,8 +1,10 @@
+import json
 import math
+from pathlib import Path
 from typing import Literal
 
 import torch
-from isaaclab.utils.math import euler_xyz_from_quat, quat_from_euler_xyz
+from isaaclab.utils.math import euler_xyz_from_quat, quat_apply, quat_from_angle_axis, quat_from_euler_xyz, quat_from_matrix, quat_inv, quat_mul
 
 from DoorOpening.constants.robot_constants import (
     DRIVEN_FINGER_JOINT_NAME,
@@ -145,8 +147,58 @@ def state_machine_offline_push_right_door(
         robot_initial_q, door_initial_q
     )
 
+    _set_gripper_fraction(q_robot, 1.0)
+
     base_target_rot = robot_initial_pose[:, 3:].to(device).clone()
-    default_palm_rot = get_rotation_quat(math.pi, math.pi, math.pi, device)
+    from yourdfpy import URDF
+
+    door_urdf = URDF.load(door_urdf_path, load_meshes=False)
+    robot_urdf = URDF.load(robot_urdf_path, load_meshes=False)
+    tcp_offset = door_initial_pose.new_tensor(robot_urdf.get_transform("palm_center", "panda_hand")[:3, 3]).to(device)
+    meta_path = Path(door_urdf_path).with_name("variant_meta.json")
+    handle = json.loads(meta_path.read_text()).get("handle", {}) if meta_path.exists() else {}
+    lever = next((part for part in handle.get("collision_primitives", [])
+                  if part["name"] == "handle_main_lever"), None)
+
+    pregrasp_lift = 0.085
+    pregrasp_right = 0.035
+    lever_stop = float(door_urdf.joint_map["joint_2"].limit.upper)
+    lever_axis = door_initial_pose.new_tensor(door_urdf.joint_map["joint_2"].axis).to(device)
+
+    def grasp_pose(door_q, lift=0.0, right_offset=0.0):
+        door_urdf.update_cfg({"joint_1": float(door_q[0]), "joint_2": float(door_q[1])})
+        transform = door_initial_pose.new_tensor(door_urdf.get_transform("link_2")).to(device)
+        door_rot = door_initial_pose[:, 3:].to(device)
+        bar_axis = transform[:3, :3] @ transform.new_tensor(handle.get("lever_direction_link2", [-1., 0., 0.]))
+        world_axis = quat_apply(door_rot, bar_axis[None])
+        down = world_axis.new_tensor([[0., 0., -1.]])
+        # The jaw closes across the lever while the TCP approaches from above.
+        across = torch.nn.functional.normalize(torch.linalg.cross(down, world_axis), dim=-1)
+        along = torch.linalg.cross(across, down)
+        world_quat = quat_from_matrix(torch.stack((along, across, down), dim=-1))
+        # As in left pull, progressively roll the hand around the actual
+        # lever axis during the press. The tilt unwinds as the lever releases.
+        press_fraction = (door_q[1:2] / lever_stop).clamp(0., 1.)
+        axis_world = quat_apply(door_rot, (transform[:3, :3] @ lever_axis)[None])
+        press_rot = quat_from_angle_axis(press_fraction * math.radians(20.0), axis_world)
+        world_quat = quat_mul(press_rot, world_quat)
+        if lever is not None:
+            local_center = transform.new_tensor(lever["origin_xyz"])
+            door_center = transform[:3, :3] @ local_center + transform[:3, 3]
+            center = door_initial_pose[:, :3].to(device) + quat_apply(door_rot, door_center[None])
+        else:
+            from DoorOpening.utils.state_machine.api import get_handle_bar_pos
+            center = get_handle_bar_pos(door_urdf_path, door_initial_pose, door_q[None]).to(device)
+        root = robot_initial_pose[:, 3:].to(device)
+        base_quat = quat_mul(quat_inv(root), world_quat)
+        # IK targets panda_hand. Subtract the rotated hand-to-TCP offset to
+        # put palm_center, midway between the fingers, on the lever.
+        encoded = quat_mul(root, base_quat[:, [1, 2, 3, 0]])
+        # Robot-local right in world coordinates, independent of handle yaw.
+        right = quat_apply(root, center.new_tensor([[0., -1., 0.]]))
+        wrist_pos = center - lift * down + right_offset * right
+        return _make_pose(wrist_pos - quat_apply(world_quat, tcp_offset[None]), encoded)
+
     push_palm_rot = get_rotation_quat(0.0, 0.0, -math.pi / 2, device)
     franka_default_q = torch.tensor(
         [FRANKA_DEFAULT_JOINT_POS[name] for name in FRANKA_JOINT_NAMES],
@@ -178,107 +230,55 @@ def state_machine_offline_push_right_door(
     ).to(device)
 
     base_target_pos = handle_pos.clone()
-    # Base pulled back for more grasp standoff (0.67); palm offsets unchanged.
-    base_target_pos[:, 0] += 0.67
+    # Move the base closer to keep the short approach within the arm workspace.
+    base_target_pos[:, 0] += 0.49
     # Base moved a little inward (toward door center, -y; was -0.3) so it doesn't sit out by the wall.
     base_target_pos[:, 1] += -0.35
     base_target_pose = _make_pose(base_target_pos, base_target_rot)
 
-    palm_target_pos = handle_pos.clone()
-    # Moved back (0.40 -> 0.45): wider palm<->door x gap to compensate for removing the
-    # finger<->panel penalty.
-    palm_target_pos[:, 0] += 0.45
-    # Slightly inward (-y; was -0.20).
-    palm_target_pos[:, 1] += -0.2
-    palm_target_pos[:, 2] += 0.25
-    palm_target_pose = _make_pose(palm_target_pos, default_palm_rot)
-
-    q_robot[:10] = solve_ik(
-        robot_urdf_path,
-        q_robot[:10],
-        palm_pose=palm_target_pose,
-        base_pose=base_target_pose,
-        robot_initial_pose=robot_initial_pose,
+    # Solve the centered grasp first, then walk backward along the approach
+    # using the neighboring arm solution as the seed at each waypoint.
+    palm_target_pose = grasp_pose(q_door)
+    grasp_joints = solve_ik(
+        robot_urdf_path, q_robot[:10], palm_pose=palm_target_pose,
+        base_pose=base_target_pose, robot_initial_pose=robot_initial_pose,
     )[0]
+    approach_joints = [grasp_joints]
+    for fraction in (0.25, 0.50, 0.75, 1.0):
+        approach_pose = grasp_pose(q_door, lift=pregrasp_lift * fraction,
+                                   right_offset=pregrasp_right * fraction)
+        joints = solve_ik(
+            robot_urdf_path, approach_joints[-1], palm_pose=approach_pose,
+            base_pose=base_target_pose, robot_initial_pose=robot_initial_pose,
+            num_attempts=1,
+        )[0]
+        approach_joints.append(joints)
 
-
-    _append_state(
-        robot_traj,
-        door_traj,
-        key_idx_in_key_indices,
-        q_robot,
-        q_door,
-        mark_keyframe=True,
-    )
-
-    # -------------------------
-    # Step 2: Move to grasp
-    # -------------------------
-    palm_target_pos = handle_pos.clone()
-    # Palm<->door x gap kept at 0.035, matching the pull planners so every grasp reaches the same
-    # distance out from the panel. Left/right nudge still not applied on push; y = -0.10.
-    palm_target_pos[:, 0] += 0.035
-    palm_target_pos[:, 1] += -0.085
-    palm_target_pos[:, 2] += 0.1
-    palm_target_pose = _make_pose(palm_target_pos, default_palm_rot)
-
-    q_robot[:10] = solve_ik(
-        robot_urdf_path,
-        q_robot[:10],
-        palm_pose=palm_target_pose,
-        base_pose=base_target_pose,
-        robot_initial_pose=robot_initial_pose,
-    )[0]
-    _set_gripper_fraction(q_robot, 0.7)
-
-    _append_state(
-        robot_traj,
-        door_traj,
-        key_idx_in_key_indices,
-        q_robot,
-        q_door,
-        mark_keyframe=True,
-    )
+    for index, joints in enumerate(reversed(approach_joints)):
+        q_robot[:10] = joints
+        _append_state(robot_traj, door_traj, key_idx_in_key_indices, q_robot, q_door,
+                      mark_keyframe=index in (0, len(approach_joints) - 1))
 
     # -------------------------
     # Step 3: Rotate hinge (unlatch)
     # -------------------------
-    q_door = torch.tensor([0.0, 1.05], device=device)
-
-    palm_target_pose = palm_target_pose.clone()
-    palm_target_pose[:, 1] += 0
-    palm_target_pose[:, 2] -= 0.08
-    palm_target_pose[:, 3:] = get_rotation_quat(
-        math.pi,
-        math.pi,
-        math.pi + 0.25,
-        device,
-    )
-
-    q_robot[:10] = solve_ik(
-        robot_urdf_path,
-        q_robot[:10],
-        palm_pose=palm_target_pose,
-        base_pose=base_target_pose,
-        robot_initial_pose=robot_initial_pose,
-    )[0]
-
-    _append_state(
-        robot_traj,
-        door_traj,
-        key_idx_in_key_indices,
-        q_robot,
-        q_door,
-        mark_keyframe=True,
-    )
+    for index, angle in enumerate(torch.linspace(float(q_door[1]), lever_stop, 9)[1:]):
+        q_door = torch.tensor([0.0, float(angle)], device=device)
+        palm_target_pose = grasp_pose(q_door)
+        q_robot[:10] = solve_ik(
+            robot_urdf_path, q_robot[:10], palm_pose=palm_target_pose,
+            base_pose=base_target_pose, robot_initial_pose=robot_initial_pose,
+        )[0]
+        _append_state(robot_traj, door_traj, key_idx_in_key_indices, q_robot, q_door,
+                      mark_keyframe=index == 7)
 
     # -------------------------
     # Step 4: Open the door farther while holding the handle and keeping base clearance
     # -------------------------
-    push_theta_start = 0.30
+    push_theta_start = 0.05
     push_theta_stop = 1.50
-    push_theta_step = 0.10
-    hold_palm_rot_roll_base = math.pi
+    push_theta_step = 0.05
+
 
     for theta in torch.arange(
         push_theta_start,
@@ -286,7 +286,7 @@ def state_machine_offline_push_right_door(
         push_theta_step,
         device=device,
     ):
-        q_door = torch.tensor([theta.item(), 0.0], device=device)
+        q_door = torch.tensor([theta.item(), lever_stop * max(0., 1. - theta.item() / .30)], device=device)
 
         handle_pos = get_hinge_pos(
             door_urdf_path,
@@ -295,30 +295,11 @@ def state_machine_offline_push_right_door(
         ).to(device)
 
         base_target_pos = handle_pos.clone()
-        base_target_pos[:, 0] += 0.55
+        base_target_pos[:, 0] += 0.45
         base_target_pos[:, 1] = 0.05
         base_target_pose = _make_pose(base_target_pos, base_target_rot)
 
-        # Offset palm outward from panel surface — get_hinge_pos returns centroid at the panel
-        push_palm_x_offset = 0.08
-        push_palm_y_offset = -0.10
-        palm_dx, palm_dy = _rotate_xy_counterclockwise(
-            push_palm_x_offset,
-            push_palm_y_offset,
-            theta,
-        )
-
-        palm_target_pos = handle_pos.clone()
-        palm_target_pos[:, 0] += palm_dx
-        palm_target_pos[:, 1] += palm_dy
-        palm_target_pos[:, 2] += 0.08
-        hold_palm_rot = get_rotation_quat(
-            hold_palm_rot_roll_base + 0.9 * theta.item(),
-            math.pi * 4 / 5,
-            math.pi + 0.10,
-            device,
-        )
-        palm_target_pose = _make_pose(palm_target_pos, hold_palm_rot)
+        palm_target_pose = grasp_pose(q_door)
 
         q_robot[:10] = solve_ik(
             robot_urdf_path,
@@ -326,15 +307,8 @@ def state_machine_offline_push_right_door(
             palm_pose=palm_target_pose,
             base_pose=base_target_pose,
             robot_initial_pose=robot_initial_pose,
-            num_attempts=1,  # loop body: single seed for continuity (no random-restart branch jumps)
+            num_attempts=4,  # Try the previous solution first, then recover if IK stalls.
         )[0]
-        # Grasp the handle until the door is cracked open (~0.4 rad), then relax to a PARTLY
-        # open hand (not fully open) and push the rest of the way with it.
-        if theta.item() < 0.4:
-            _set_gripper_fraction(q_robot, 0.7)
-        else:
-            _set_gripper_fraction(q_robot, 0.85)
-
         _append_state(
             robot_traj,
             door_traj,

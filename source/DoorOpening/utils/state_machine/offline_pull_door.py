@@ -900,16 +900,20 @@ def _grasp_orientation_from_baseline(door_initial_pose, robot_initial_pose, samp
     return quat_mul(root, encoded_base)
 
 
-def _handle_axis_world(door_urdf_path, door_initial_pose, device):
-    # At zero panel and handle angles, transform the URDF joint axis into world.
+def _door_joint_axis_world(door_urdf_path, door_initial_pose, device, joint_name):
+    # Transform the URDF joint axis at the closed pose into world coordinates.
     from yourdfpy import URDF
     door = URDF.load(door_urdf_path, load_meshes=False)
-    joint = door.joint_map["joint_2"]
+    joint = door.joint_map[joint_name]
     link_transform = door.get_transform(joint.child)
     axis_door = link_transform[:3, :3] @ joint.axis
     axis_door = torch.as_tensor(axis_door, dtype=door_initial_pose.dtype, device=device).reshape(1, 3)
     axis_world = quat_apply(door_initial_pose[:, 3:].to(device), axis_door)
     return axis_world / torch.linalg.vector_norm(axis_world, dim=-1, keepdim=True)
+
+
+def _handle_axis_world(door_urdf_path, door_initial_pose, device):
+    return _door_joint_axis_world(door_urdf_path, door_initial_pose, device, "joint_2")
 
 
 def _rotate_encoded_hand_about_world_axis(encoded_hand, robot_initial_pose, axis_world, angle):
